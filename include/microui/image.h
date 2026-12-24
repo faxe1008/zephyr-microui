@@ -24,7 +24,7 @@ struct mu_ImageDescriptor {
     uint32_t stride;
     uint32_t data_size;
     const uint8_t *data;
-    enum display_pixel_format pixel_format;
+    pixel_format_t pixel_format;
     enum mu_ImageDataCompression compression;
 };
 

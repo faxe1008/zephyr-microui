@@ -934,7 +934,7 @@ static void renderer_present(void)
 #ifdef CONFIG_MICROUI_DRAW_EXTENSIONS
 
 static __always_inline mu_Color pixel_to_color(const uint8_t *src, int offset,
-					       enum display_pixel_format format)
+					       pixel_format_t format)
 {
 	mu_Color color = {0, 0, 0, 255};
 
