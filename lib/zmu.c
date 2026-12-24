@@ -37,10 +37,14 @@ LOG_MODULE_REGISTER(microui_zmu, LOG_LEVEL_INF);
 #define DISPLAY_WIDTH           DT_PROP(DISPLAY_NODE, width)
 #define DISPLAY_HEIGHT          DT_PROP(DISPLAY_NODE, height)
 #define DISPLAY_BYTES_PER_PIXEL (CONFIG_MICROUI_BITS_PER_PIXEL / 8)
-#define DISPLAY_STRIDE          (ROUND_UP(DISPLAY_WIDTH, 8) * DISPLAY_BYTES_PER_PIXEL)
+#define DISPLAY_STRIDE_ALIGN    \
+	((IS_ENABLED(CONFIG_MICROUI_DIRTY_RECTS) && CONFIG_MICROUI_BITS_PER_PIXEL >= 8) ? 1 : 8)
+#define DISPLAY_STRIDE          (ROUND_UP(DISPLAY_WIDTH, DISPLAY_STRIDE_ALIGN) * \
+				 DISPLAY_BYTES_PER_PIXEL)
+#define DISPLAY_BUFFER_SIZE     ((CONFIG_MICROUI_BITS_PER_PIXEL * \
+				  ROUND_UP(DISPLAY_WIDTH, DISPLAY_STRIDE_ALIGN) * DISPLAY_HEIGHT) / 8)
 
-#define DISPLAY_BUFFER_SIZE                                                                        \
-	(CONFIG_MICROUI_BITS_PER_PIXEL * ROUND_UP(DISPLAY_WIDTH, 8) * DISPLAY_HEIGHT) / 8
+static const mu_Rect screen_rect = {0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT};
 
 static const struct device *display_dev = DEVICE_DT_GET(DISPLAY_NODE);
 static uint8_t display_buffer[DISPLAY_BUFFER_SIZE] __aligned(4);
@@ -52,6 +56,27 @@ static mu_Color bg_color = {90, 95, 100, 255};
 
 /* Clipping rectangle */
 static mu_Rect clip_rect = {0, 0, 0, 0};
+
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+/* Bounds currently being rendered (full display or one dirty rectangle) */
+static mu_Rect render_bounds = {0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT};
+
+struct dirty_command_state {
+	uint32_t hash;
+	uint16_t x;
+	uint16_t y;
+	uint16_t w;
+	uint16_t h;
+};
+
+static struct dirty_command_state dirty_prev_commands[CONFIG_MICROUI_DIRTY_COMMAND_COUNT];
+static int dirty_prev_command_count;
+static bool dirty_prev_valid;
+static bool dirty_bg_color_pending;
+static bool dirty_partial_flush_disabled;
+static bool dirty_frame_uses_alpha;
+static uint8_t dirty_flush_buffer[CONFIG_MICROUI_DIRTY_FLUSH_BUFFER_SIZE] __aligned(4);
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
 
 /* Text width cache */
 #ifdef CONFIG_MICROUI_TEXT_WIDTH_CACHE
@@ -539,6 +564,26 @@ static __always_inline void set_pixel_unchecked(int x, int y, uint32_t pixel)
 #endif
 }
 
+static __always_inline bool renderer_is_mono_format(void)
+{
+#ifdef CONFIG_MICROUI_RENDER_MONO
+	return display_caps.current_pixel_format == PIXEL_FORMAT_MONO01 ||
+	       display_caps.current_pixel_format == PIXEL_FORMAT_MONO10;
+#else
+	return false;
+#endif
+}
+
+static __always_inline bool renderer_alpha_blending_active(void)
+{
+#ifdef CONFIG_MICROUI_ALPHA_BLENDING
+	return display_caps.current_pixel_format == PIXEL_FORMAT_ARGB_8888 ||
+	       display_caps.current_pixel_format == PIXEL_FORMAT_AL_88;
+#else
+	return false;
+#endif
+}
+
 static __always_inline void set_pixel(int x, int y, uint32_t pixel)
 {
 	if (x < clip_rect.x || y < clip_rect.y || x >= clip_rect.x + clip_rect.w ||
@@ -587,8 +632,7 @@ static __always_inline void draw_glyph(const struct mu_FontGlyph *glyph, int x, 
 
 	/* Compute visible bounds by intersecting glyph rect with display and clip rect */
 	mu_Rect glyph_rect = mu_rect(x, y, glyph->width, font->height);
-	mu_Rect display_rect = mu_rect(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-	mu_Rect visible = intersect_rects(glyph_rect, display_rect);
+	mu_Rect visible = intersect_rects(glyph_rect, screen_rect);
 
 	visible = intersect_rects(visible, clip_rect);
 
@@ -674,6 +718,14 @@ static void renderer_init(void)
 	clip_rect.y = 0;
 	clip_rect.w = DISPLAY_WIDTH;
 	clip_rect.h = DISPLAY_HEIGHT;
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+	render_bounds = clip_rect;
+	dirty_prev_command_count = 0;
+	dirty_prev_valid = false;
+	dirty_bg_color_pending = false;
+	dirty_partial_flush_disabled = false;
+	dirty_frame_uses_alpha = false;
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
 
 	memset(display_buffer, 0, DISPLAY_BUFFER_SIZE);
 
@@ -684,17 +736,18 @@ static void renderer_draw_rect(mu_Rect rect, mu_Color color)
 {
 	uint32_t pixel = color_to_pixel(color);
 
-	/* Clamp to display bounds (microui already handled clip rect intersection) */
-	mu_Rect display_rect = mu_rect(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-	rect = intersect_rects(rect, display_rect);
+	/* Clamp to display bounds */
+	rect = intersect_rects(rect, screen_rect);
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+	/* Dirty rendering must not modify pixels outside the active clip rectangle. */
+	rect = intersect_rects(rect, clip_rect);
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
 
 	if (rect.w == 0 || rect.h == 0) {
 		return;
 	}
 
-#ifdef CONFIG_MICROUI_RENDER_MONO
-	if (display_caps.current_pixel_format == PIXEL_FORMAT_MONO01 ||
-	    display_caps.current_pixel_format == PIXEL_FORMAT_MONO10) {
+	if (renderer_is_mono_format()) {
 		for (int y = rect.y; y < rect.y + rect.h; y++) {
 			for (int x = rect.x; x < rect.x + rect.w; x++) {
 				set_pixel_unchecked(x, y, pixel);
@@ -702,7 +755,6 @@ static void renderer_draw_rect(mu_Rect rect, mu_Color color)
 		}
 		return;
 	}
-#endif /* CONFIG_MICROUI_RENDER_MONO */
 
 #ifdef CONFIG_MICROUI_ALPHA_BLENDING
 	/* When alpha blending with non-opaque color, must blend each pixel individually */
@@ -907,11 +959,77 @@ static int renderer_get_text_height(mu_Font f)
 
 static void renderer_set_clip_rect(mu_Rect rect)
 {
-	static mu_Rect screen_rect = {0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT};
 	clip_rect = intersect_rects(rect, screen_rect);
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+	clip_rect = intersect_rects(clip_rect, render_bounds);
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
 }
 
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+static void renderer_reset_clip(void)
+{
+	render_bounds = screen_rect;
+	clip_rect = screen_rect;
+}
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
+
 #ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+static void renderer_clear_rect(mu_Rect rect, mu_Color color)
+{
+	uint32_t pixel = color_to_pixel(color);
+
+	rect = intersect_rects(rect, screen_rect);
+	if (rect.w <= 0 || rect.h <= 0) {
+		return;
+	}
+
+	if (renderer_is_mono_format()) {
+		for (int y = rect.y; y < rect.y + rect.h; y++) {
+			for (int x = rect.x; x < rect.x + rect.w; x++) {
+				set_pixel_unchecked(x, y, pixel);
+			}
+		}
+		return;
+	}
+
+	for (int x = rect.x; x < rect.x + rect.w; x++) {
+		set_pixel_unchecked(x, rect.y, pixel);
+	}
+
+	if (rect.h == 1) {
+		return;
+	}
+
+	uint8_t *src_row = display_buffer + (rect.y * DISPLAY_STRIDE) +
+			   (rect.x * DISPLAY_BYTES_PER_PIXEL);
+	int row_bytes = rect.w * DISPLAY_BYTES_PER_PIXEL;
+	for (int y = 1; y < rect.h; y++) {
+		uint8_t *dst_row = src_row + (y * DISPLAY_STRIDE);
+		memcpy(dst_row, src_row, row_bytes);
+	}
+}
+
+static void renderer_clear(mu_Color color)
+{
+	if (DISPLAY_BYTES_PER_PIXEL > 0 && !renderer_is_mono_format()) {
+		renderer_clear_rect(mu_rect(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT), color);
+		return;
+	}
+
+	/* Keep the existing full-clear path for formats that cannot be partially flushed. */
+	uint32_t pixel = color_to_pixel(color);
+	for (int x = 0; x < DISPLAY_WIDTH; x++) {
+		set_pixel_unchecked(x, 0, pixel);
+	}
+	uint8_t *src_row = display_buffer;
+	int row_bytes = DISPLAY_WIDTH * DISPLAY_BYTES_PER_PIXEL;
+	for (int y = 1; y < DISPLAY_HEIGHT; y++) {
+		uint8_t *dst_row = src_row + (y * DISPLAY_STRIDE);
+		memcpy(dst_row, src_row, row_bytes);
+	}
+}
+#else
 static void renderer_clear(mu_Color color)
 {
 	uint32_t pixel = color_to_pixel(color);
@@ -925,6 +1043,7 @@ static void renderer_clear(mu_Color color)
 		memcpy(dst_row, src_row, row_bytes);
 	}
 }
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
 #endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
 
 static void renderer_present(void)
@@ -1128,8 +1247,7 @@ static void renderer_draw_image(mu_Vec2 pos, mu_Image image)
 
 	/* Calculate visible region by intersecting image rect with display bounds */
 	mu_Rect img_rect = mu_rect(pos.x, pos.y, img_desc->width, img_desc->height);
-	mu_Rect display_rect = mu_rect(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-	mu_Rect visible = intersect_rects(img_rect, display_rect);
+	mu_Rect visible = intersect_rects(img_rect, screen_rect);
 
 	visible = intersect_rects(visible, clip_rect);
 
@@ -1322,23 +1440,590 @@ static void renderer_draw_triangle(mu_Vec2 p0, mu_Vec2 p1, mu_Vec2 p2, mu_Color 
 
 #endif
 
-void mu_set_bg_color(mu_Color color)
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+static bool dirty_rects_intersect(mu_Rect r1, mu_Rect r2)
 {
-	bg_color = color;
+	return r1.x < r2.x + r2.w && r1.x + r1.w > r2.x && r1.y < r2.y + r2.h &&
+	       r1.y + r1.h > r2.y;
 }
 
-mu_Context *mu_get_context(void)
+static bool dirty_rects_touch(mu_Rect r1, mu_Rect r2)
 {
-	return &mu_ctx;
+	return r1.x <= r2.x + r2.w && r1.x + r1.w >= r2.x && r1.y <= r2.y + r2.h &&
+	       r1.y + r1.h >= r2.y;
 }
 
-void mu_render(void)
+static mu_Rect dirty_rect_union(mu_Rect r1, mu_Rect r2)
 {
-#ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
-	renderer_clear(bg_color);
-#endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
+	int x1 = mu_min(r1.x, r2.x);
+	int y1 = mu_min(r1.y, r2.y);
+	int x2 = mu_max(r1.x + r1.w, r2.x + r2.w);
+	int y2 = mu_max(r1.y + r1.h, r2.y + r2.h);
+
+	return mu_rect(x1, y1, x2 - x1, y2 - y1);
+}
+
+static bool dirty_rects_add(mu_Rect *rects, int *count, mu_Rect rect)
+{
+	bool merged;
+
+	rect = intersect_rects(rect, screen_rect);
+	if (rect.w <= 0 || rect.h <= 0) {
+		return true;
+	}
+
+	do {
+		merged = false;
+		for (int i = 0; i < *count; i++) {
+			if (dirty_rects_touch(rects[i], rect)) {
+				rect = dirty_rect_union(rects[i], rect);
+				rects[i] = rects[*count - 1];
+				(*count)--;
+				merged = true;
+				break;
+			}
+		}
+	} while (merged);
+
+	if (rect.x == 0 && rect.y == 0 && rect.w == DISPLAY_WIDTH &&
+	    rect.h == DISPLAY_HEIGHT) {
+		return false;
+	}
+
+	if (*count >= CONFIG_MICROUI_DIRTY_RECT_COUNT) {
+		return false;
+	}
+
+	rects[*count] = rect;
+	(*count)++;
+
+	return true;
+}
+
+static bool dirty_rects_expand_full_width(mu_Rect *rects, int *count)
+{
+	mu_Rect merged_rects[CONFIG_MICROUI_DIRTY_RECT_COUNT];
+	int merged_count = 0;
+
+	for (int i = 0; i < *count; i++) {
+		mu_Rect rect = mu_rect(0, rects[i].y, DISPLAY_WIDTH, rects[i].h);
+		bool merged;
+
+		do {
+			merged = false;
+			for (int j = 0; j < merged_count; j++) {
+				if (dirty_rects_touch(merged_rects[j], rect)) {
+					rect = dirty_rect_union(merged_rects[j], rect);
+					merged_rects[j] = merged_rects[merged_count - 1];
+					merged_count--;
+					merged = true;
+					break;
+				}
+			}
+		} while (merged);
+
+		rect = intersect_rects(rect, screen_rect);
+		if (rect.w <= 0 || rect.h <= 0) {
+			continue;
+		}
+		if (rect.h == DISPLAY_HEIGHT) {
+			return false;
+		}
+		if (merged_count >= CONFIG_MICROUI_DIRTY_RECT_COUNT) {
+			return false;
+		}
+		merged_rects[merged_count++] = rect;
+	}
+
+	memcpy(rects, merged_rects, merged_count * sizeof(merged_rects[0]));
+	*count = merged_count;
+	return true;
+}
+
+static inline uint32_t dirty_hash_bytes(uint32_t hash, const void *data, size_t len)
+{
+	const uint8_t *bytes = data;
+
+	for (size_t i = 0; i < len; i++) {
+		hash ^= bytes[i];
+		hash *= 16777619u;
+	}
+
+	return hash;
+}
+
+static inline uint32_t dirty_hash_u32(uint32_t hash, uint32_t value)
+{
+	return dirty_hash_bytes(hash, &value, sizeof(value));
+}
+
+static inline uint32_t dirty_hash_int(uint32_t hash, int value)
+{
+	return dirty_hash_u32(hash, (uint32_t)value);
+}
+
+static inline uint32_t dirty_hash_ptr(uint32_t hash, const void *ptr)
+{
+	uintptr_t value = (uintptr_t)ptr;
+
+	return dirty_hash_bytes(hash, &value, sizeof(value));
+}
+
+static inline uint32_t dirty_hash_rect(uint32_t hash, mu_Rect rect)
+{
+	hash = dirty_hash_int(hash, rect.x);
+	hash = dirty_hash_int(hash, rect.y);
+	hash = dirty_hash_int(hash, rect.w);
+	hash = dirty_hash_int(hash, rect.h);
+	return hash;
+}
+
+static inline uint32_t dirty_hash_color(uint32_t hash, mu_Color color)
+{
+	hash = dirty_hash_u32(hash, color.r);
+	hash = dirty_hash_u32(hash, color.g);
+	hash = dirty_hash_u32(hash, color.b);
+	hash = dirty_hash_u32(hash, color.a);
+	return hash;
+}
+
+static uint32_t dirty_hash_command(const mu_Command *cmd, mu_Rect clip)
+{
+	uint32_t hash = 2166136261u;
+
+	hash = dirty_hash_int(hash, cmd->type);
+	hash = dirty_hash_rect(hash, clip);
+
+	switch (cmd->type) {
+	case MU_COMMAND_TEXT: {
+		const char *str = cmd->text.str;
+		size_t len = strlen(str);
+
+		hash = dirty_hash_ptr(hash, cmd->text.font);
+		hash = dirty_hash_int(hash, cmd->text.pos.x);
+		hash = dirty_hash_int(hash, cmd->text.pos.y);
+		hash = dirty_hash_color(hash, cmd->text.color);
+		hash = dirty_hash_u32(hash, (uint32_t)len);
+		hash = dirty_hash_bytes(hash, str, len);
+		break;
+	}
+	case MU_COMMAND_RECT:
+		hash = dirty_hash_rect(hash, cmd->rect.rect);
+		hash = dirty_hash_color(hash, cmd->rect.color);
+		break;
+	case MU_COMMAND_ICON:
+		hash = dirty_hash_rect(hash, cmd->icon.rect);
+		hash = dirty_hash_int(hash, cmd->icon.id);
+		hash = dirty_hash_color(hash, cmd->icon.color);
+		break;
+#ifdef CONFIG_MICROUI_DRAW_EXTENSIONS
+	case MU_COMMAND_ARC:
+		hash = dirty_hash_int(hash, cmd->arc.center.x);
+		hash = dirty_hash_int(hash, cmd->arc.center.y);
+		hash = dirty_hash_int(hash, cmd->arc.radius);
+		hash = dirty_hash_int(hash, cmd->arc.thickness);
+		hash = dirty_hash_bytes(hash, &cmd->arc.start_angle,
+					sizeof(cmd->arc.start_angle));
+		hash = dirty_hash_bytes(hash, &cmd->arc.end_angle,
+					sizeof(cmd->arc.end_angle));
+		hash = dirty_hash_color(hash, cmd->arc.color);
+		break;
+	case MU_COMMAND_CIRCLE:
+		hash = dirty_hash_int(hash, cmd->circle.center.x);
+		hash = dirty_hash_int(hash, cmd->circle.center.y);
+		hash = dirty_hash_int(hash, cmd->circle.radius);
+		hash = dirty_hash_color(hash, cmd->circle.color);
+		break;
+	case MU_COMMAND_LINE:
+		hash = dirty_hash_int(hash, cmd->line.p0.x);
+		hash = dirty_hash_int(hash, cmd->line.p0.y);
+		hash = dirty_hash_int(hash, cmd->line.p1.x);
+		hash = dirty_hash_int(hash, cmd->line.p1.y);
+		hash = dirty_hash_int(hash, cmd->line.thickness);
+		hash = dirty_hash_color(hash, cmd->line.color);
+		break;
+	case MU_COMMAND_IMAGE:
+		hash = dirty_hash_int(hash, cmd->image.pos.x);
+		hash = dirty_hash_int(hash, cmd->image.pos.y);
+		hash = dirty_hash_ptr(hash, cmd->image.image);
+		if (cmd->image.image != NULL) {
+			const struct mu_ImageDescriptor *img_desc = cmd->image.image;
+
+			hash = dirty_hash_u32(hash, img_desc->width);
+			hash = dirty_hash_u32(hash, img_desc->height);
+			hash = dirty_hash_u32(hash, img_desc->stride);
+			hash = dirty_hash_u32(hash, img_desc->data_size);
+			hash = dirty_hash_ptr(hash, img_desc->data);
+			hash = dirty_hash_u32(hash, (uint32_t)img_desc->pixel_format);
+			hash = dirty_hash_u32(hash, (uint32_t)img_desc->compression);
+		}
+		break;
+	case MU_COMMAND_TRIANGLE:
+		hash = dirty_hash_int(hash, cmd->triangle.p0.x);
+		hash = dirty_hash_int(hash, cmd->triangle.p0.y);
+		hash = dirty_hash_int(hash, cmd->triangle.p1.x);
+		hash = dirty_hash_int(hash, cmd->triangle.p1.y);
+		hash = dirty_hash_int(hash, cmd->triangle.p2.x);
+		hash = dirty_hash_int(hash, cmd->triangle.p2.y);
+		hash = dirty_hash_color(hash, cmd->triangle.color);
+		break;
+#endif /* CONFIG_MICROUI_DRAW_EXTENSIONS */
+	default:
+		break;
+	}
+
+	return hash;
+}
+
+static bool renderer_get_text_bounds(mu_Font f, const char *text, mu_Vec2 pos, mu_Rect *rect)
+{
+	const struct mu_FontDescriptor *font = (const struct mu_FontDescriptor *)f;
+	int x = pos.x;
+	int min_x = x;
+	int max_x = x;
+#ifdef CONFIG_MICROUI_FONT_KERNING
+	bool has_prev_codepoint = false;
+	uint32_t prev_codepoint = 0;
+#endif /* CONFIG_MICROUI_FONT_KERNING */
+	const char *current = text;
+
+	if (!font || !text) {
+		return false;
+	}
+
+	while (*current) {
+		uint32_t codepoint;
+		int bytes_consumed = next_utf8_codepoint(current, &codepoint);
+
+		if (unlikely(bytes_consumed == 0)) {
+			break;
+		}
+
+#ifdef CONFIG_MICROUI_FONT_KERNING
+		if (has_prev_codepoint) {
+			x += find_kerning_adjustment(font, prev_codepoint, codepoint);
+		}
+		has_prev_codepoint = true;
+		prev_codepoint = codepoint;
+#endif /* CONFIG_MICROUI_FONT_KERNING */
+
+		const struct mu_FontGlyph *glyph = find_glyph(font, codepoint);
+		if (likely(glyph)) {
+			if (glyph->width > 0) {
+				min_x = mu_min(min_x, x);
+				max_x = mu_max(max_x, x + glyph->width);
+			}
+			x += glyph->width;
+		} else {
+			x += font->default_width;
+		}
+
+		current += bytes_consumed;
+	}
+
+	if (max_x <= min_x) {
+		return false;
+	}
+
+	*rect = mu_rect(min_x, pos.y, max_x - min_x, font->height);
+	return rect->w > 0 && rect->h > 0;
+}
+
+static bool command_get_bounds(const mu_Command *cmd, mu_Rect *rect)
+{
+	switch (cmd->type) {
+	case MU_COMMAND_TEXT:
+		if (!renderer_get_text_bounds(cmd->text.font, cmd->text.str, cmd->text.pos,
+					      rect)) {
+			return false;
+		}
+		break;
+	case MU_COMMAND_RECT:
+		*rect = cmd->rect.rect;
+		break;
+	case MU_COMMAND_ICON:
+		*rect = cmd->icon.rect;
+		/* Icon strokes are computed from the rect and can extend by an inset for
+		 * very small rects.
+		 */
+		*rect = mu_rect(rect->x - 2, rect->y - 2, rect->w + 4, rect->h + 4);
+		break;
+#ifdef CONFIG_MICROUI_DRAW_EXTENSIONS
+	case MU_COMMAND_ARC: {
+		int extent = cmd->arc.radius + (cmd->arc.thickness + 1) / 2 + 1;
+
+		*rect = mu_rect(cmd->arc.center.x - extent, cmd->arc.center.y - extent,
+				extent * 2 + 1, extent * 2 + 1);
+		break;
+	}
+	case MU_COMMAND_CIRCLE: {
+		int extent = cmd->circle.radius + 1;
+
+		*rect = mu_rect(cmd->circle.center.x - extent, cmd->circle.center.y - extent,
+				extent * 2 + 1, extent * 2 + 1);
+		break;
+	}
+	case MU_COMMAND_LINE: {
+		uint8_t thickness = (uint8_t)cmd->line.thickness;
+		int half = thickness / 2;
+		int min_x = mu_min(cmd->line.p0.x, cmd->line.p1.x) - half;
+		int min_y = mu_min(cmd->line.p0.y, cmd->line.p1.y) - half;
+		int max_x = mu_max(cmd->line.p0.x, cmd->line.p1.x) + half;
+		int max_y = mu_max(cmd->line.p0.y, cmd->line.p1.y) + half;
+
+		*rect = mu_rect(min_x, min_y, max_x - min_x + 1, max_y - min_y + 1);
+		break;
+	}
+	case MU_COMMAND_IMAGE: {
+		int width = 0;
+		int height = 0;
+		const struct mu_ImageDescriptor *img_desc = cmd->image.image;
+
+		if (img_desc == NULL || img_desc->data == NULL) {
+			return false;
+		}
+		mu_get_img_dimensions(cmd->image.image, &width, &height);
+		if (width <= 0 || height <= 0) {
+			return false;
+		}
+		*rect = mu_rect(cmd->image.pos.x, cmd->image.pos.y, width, height);
+		break;
+	}
+	case MU_COMMAND_TRIANGLE: {
+		int min_x =
+			mu_min(cmd->triangle.p0.x, mu_min(cmd->triangle.p1.x, cmd->triangle.p2.x));
+		int min_y =
+			mu_min(cmd->triangle.p0.y, mu_min(cmd->triangle.p1.y, cmd->triangle.p2.y));
+		int max_x =
+			mu_max(cmd->triangle.p0.x, mu_max(cmd->triangle.p1.x, cmd->triangle.p2.x));
+		int max_y =
+			mu_max(cmd->triangle.p0.y, mu_max(cmd->triangle.p1.y, cmd->triangle.p2.y));
+
+		*rect = mu_rect(min_x, min_y, max_x - min_x + 2, max_y - min_y + 2);
+		break;
+	}
+#endif /* CONFIG_MICROUI_DRAW_EXTENSIONS */
+	default:
+		return false;
+	}
+
+	*rect = intersect_rects(*rect, screen_rect);
+	return rect->w > 0 && rect->h > 0;
+}
+
+static mu_Rect dirty_state_to_rect(const struct dirty_command_state *state)
+{
+	return mu_rect(state->x, state->y, state->w, state->h);
+}
+
+static bool dirty_command_uses_alpha(const mu_Command *cmd)
+{
+	if (!renderer_alpha_blending_active()) {
+		return false;
+	}
+
+	switch (cmd->type) {
+	case MU_COMMAND_TEXT:
+		return cmd->text.color.a < 255;
+	case MU_COMMAND_RECT:
+		return cmd->rect.color.a < 255;
+	case MU_COMMAND_ICON:
+		return cmd->icon.color.a < 255;
+#ifdef CONFIG_MICROUI_DRAW_EXTENSIONS
+	case MU_COMMAND_ARC:
+		return cmd->arc.color.a < 255;
+	case MU_COMMAND_CIRCLE:
+		return cmd->circle.color.a < 255;
+	case MU_COMMAND_LINE:
+		return cmd->line.color.a < 255;
+	case MU_COMMAND_IMAGE:
+		if (cmd->image.image != NULL) {
+			const struct mu_ImageDescriptor *img_desc = cmd->image.image;
+
+			return img_desc->pixel_format == PIXEL_FORMAT_ARGB_8888 ||
+			       img_desc->pixel_format == PIXEL_FORMAT_AL_88;
+		}
+		return false;
+	case MU_COMMAND_TRIANGLE:
+		return cmd->triangle.color.a < 255;
+#endif /* CONFIG_MICROUI_DRAW_EXTENSIONS */
+	default:
+		return false;
+	}
+}
+
+static bool dirty_collect_rectangles(mu_Rect *rects, int *rect_count)
+{
+	bool force_full = !dirty_prev_valid;
+	bool overflow = false;
+	int count = 0;
+	int i = 0;
+	mu_Rect active_clip = screen_rect;
 	mu_Command *cmd = NULL;
+
+	dirty_frame_uses_alpha = false;
+
 	while (mu_next_command(&mu_ctx, &cmd)) {
+		if (cmd->type == MU_COMMAND_CLIP) {
+			active_clip = intersect_rects(cmd->clip.rect, screen_rect);
+			continue;
+		}
+
+		if (i >= CONFIG_MICROUI_DIRTY_COMMAND_COUNT) {
+			overflow = true;
+			break;
+		}
+
+		mu_Rect bounds = {0};
+		bool has_bounds = command_get_bounds(cmd, &bounds);
+
+		if (has_bounds) {
+			bounds = intersect_rects(bounds, active_clip);
+			has_bounds = bounds.w > 0 && bounds.h > 0;
+		}
+
+		if (dirty_command_uses_alpha(cmd)) {
+			dirty_frame_uses_alpha = true;
+		}
+
+		struct dirty_command_state current = {
+			.hash = dirty_hash_command(cmd, active_clip),
+		};
+
+		if (has_bounds) {
+			current.x = (uint16_t)bounds.x;
+			current.y = (uint16_t)bounds.y;
+			current.w = (uint16_t)bounds.w;
+			current.h = (uint16_t)bounds.h;
+		}
+
+		if (!force_full) {
+			if (i < dirty_prev_command_count) {
+				if (dirty_prev_commands[i].hash != current.hash) {
+					if (!dirty_rects_add(
+						    rects, &count,
+						    dirty_state_to_rect(&dirty_prev_commands[i]))) {
+						force_full = true;
+					}
+					if (!force_full && has_bounds &&
+					    !dirty_rects_add(rects, &count, bounds)) {
+						force_full = true;
+					}
+				}
+			} else if (has_bounds) {
+				if (!dirty_rects_add(rects, &count, bounds)) {
+					force_full = true;
+				}
+			}
+		}
+
+		dirty_prev_commands[i] = current;
+		i++;
+	}
+
+	if (!overflow && !force_full) {
+		for (int j = i; j < dirty_prev_command_count; j++) {
+			if (!dirty_rects_add(rects, &count,
+					    dirty_state_to_rect(&dirty_prev_commands[j]))) {
+				force_full = true;
+				break;
+			}
+		}
+	}
+
+	if (overflow) {
+		dirty_prev_valid = false;
+		dirty_prev_command_count = 0;
+		*rect_count = 0;
+		LOG_WRN_ONCE("MicroUI dirty region: more than %d draw commands, using full redraws",
+			     CONFIG_MICROUI_DIRTY_COMMAND_COUNT);
+		return true;
+	}
+
+	dirty_prev_valid = true;
+	dirty_prev_command_count = i;
+	*rect_count = count;
+
+	return force_full;
+}
+
+static bool renderer_can_flush_rect(const mu_Rect *rect)
+{
+	if (DISPLAY_BYTES_PER_PIXEL == 0 || renderer_is_mono_format()) {
+		return false;
+	}
+
+	if (rect->x == 0 && rect->w == DISPLAY_WIDTH &&
+	    DISPLAY_STRIDE == DISPLAY_WIDTH * DISPLAY_BYTES_PER_PIXEL) {
+		return true;
+	}
+
+	size_t total_bytes = (size_t)rect->w * (size_t)rect->h * DISPLAY_BYTES_PER_PIXEL;
+
+	return total_bytes > 0 && total_bytes <= CONFIG_MICROUI_DIRTY_FLUSH_BUFFER_SIZE;
+}
+
+static int renderer_present_rect(const mu_Rect *rect, bool is_last)
+{
+	struct display_buffer_descriptor desc = {
+		.width = rect->w,
+		.height = rect->h,
+		.pitch = rect->w,
+		.frame_incomplete = !is_last,
+	};
+
+	if (DISPLAY_BYTES_PER_PIXEL > 0 && rect->x == 0 && rect->w == DISPLAY_WIDTH &&
+	    DISPLAY_STRIDE == DISPLAY_WIDTH * DISPLAY_BYTES_PER_PIXEL) {
+		desc.pitch = DISPLAY_WIDTH;
+		desc.buf_size = DISPLAY_STRIDE * rect->h;
+		return display_write(display_dev, 0, rect->y, &desc,
+				     display_buffer + rect->y * DISPLAY_STRIDE);
+	}
+
+	uint32_t row_bytes = rect->w * DISPLAY_BYTES_PER_PIXEL;
+	uint32_t total_bytes = row_bytes * rect->h;
+
+	if (total_bytes > CONFIG_MICROUI_DIRTY_FLUSH_BUFFER_SIZE) {
+		return -EINVAL;
+	}
+
+	for (int row = 0; row < rect->h; row++) {
+		const uint8_t *src = display_buffer + (rect->y + row) * DISPLAY_STRIDE +
+				     rect->x * DISPLAY_BYTES_PER_PIXEL;
+
+		memcpy(dirty_flush_buffer + row * row_bytes, src, row_bytes);
+	}
+
+	desc.buf_size = total_bytes;
+	return display_write(display_dev, rect->x, rect->y, &desc, dirty_flush_buffer);
+}
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
+
+static void renderer_draw_commands(bool partial_update)
+{
+	mu_Command *cmd = NULL;
+
+#ifndef CONFIG_MICROUI_DIRTY_RECTS
+	(void)partial_update;
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
+
+	while (mu_next_command(&mu_ctx, &cmd)) {
+		if (cmd->type == MU_COMMAND_CLIP) {
+			renderer_set_clip_rect(cmd->clip.rect);
+			continue;
+		}
+
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+		if (partial_update) {
+			mu_Rect bounds;
+
+			if (command_get_bounds(cmd, &bounds) &&
+			    !dirty_rects_intersect(bounds, render_bounds)) {
+				continue;
+			}
+		}
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
+
 		switch (cmd->type) {
 		case MU_COMMAND_TEXT:
 			renderer_draw_text(cmd->text.font, cmd->text.str, cmd->text.pos,
@@ -1349,9 +2034,6 @@ void mu_render(void)
 			break;
 		case MU_COMMAND_ICON:
 			renderer_draw_icon(cmd->icon.id, cmd->icon.rect, cmd->icon.color);
-			break;
-		case MU_COMMAND_CLIP:
-			renderer_set_clip_rect(cmd->clip.rect);
 			break;
 #ifdef CONFIG_MICROUI_DRAW_EXTENSIONS
 		case MU_COMMAND_ARC:
@@ -1376,7 +2058,144 @@ void mu_render(void)
 #endif
 		}
 	}
+}
+
+void mu_set_bg_color(mu_Color color)
+{
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+#ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
+	if (memcmp(&bg_color, &color, sizeof(color)) != 0) {
+		dirty_bg_color_pending = true;
+	}
+#endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
+	bg_color = color;
+}
+
+mu_Context *mu_get_context(void)
+{
+	return &mu_ctx;
+}
+
+void mu_render(void)
+{
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+	if (DISPLAY_BYTES_PER_PIXEL == 0 || renderer_is_mono_format()) {
+		dirty_bg_color_pending = false;
+#ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
+		renderer_clear(bg_color);
+#endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
+		renderer_draw_commands(false);
+		renderer_present();
+		return;
+	}
+
+	mu_Rect dirty_rects[CONFIG_MICROUI_DIRTY_RECT_COUNT];
+	int dirty_count = 0;
+	bool full_redraw = dirty_collect_rectangles(dirty_rects, &dirty_count);
+
+#ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
+	if (dirty_bg_color_pending) {
+		dirty_bg_color_pending = false;
+		full_redraw = true;
+	}
+
+	/*
+	 * Full-clear replicates the first row across the display, so translucent
+	 * background colors cannot be reproduced by clearing only dirty rectangles.
+	 */
+	if (renderer_alpha_blending_active() && bg_color.a < 255) {
+		full_redraw = true;
+	}
+#else
+	/*
+	 * Without clearing, full redraws composite translucent commands over the
+	 * previous frame. Partial updates cannot reproduce that outside dirty
+	 * rectangles, so use full redraws for frames that composite alpha.
+	 */
+	if (dirty_frame_uses_alpha) {
+		full_redraw = true;
+	}
+#endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
+
+	if (!full_redraw && dirty_count == 0) {
+#ifdef CONFIG_MICROUI_LAZY_REDRAW
+		return;
+#else
+		full_redraw = true;
+#endif /* CONFIG_MICROUI_LAZY_REDRAW */
+	}
+
+	if (!full_redraw) {
+		if (dirty_partial_flush_disabled) {
+			full_redraw = true;
+		} else if ((display_caps.screen_info & SCREEN_INFO_X_ALIGNMENT_WIDTH) != 0 &&
+			   !dirty_rects_expand_full_width(dirty_rects, &dirty_count)) {
+			full_redraw = true;
+		}
+	}
+
+	if (!full_redraw) {
+		const uint64_t screen_area = (uint64_t)DISPLAY_WIDTH * DISPLAY_HEIGHT;
+		uint64_t dirty_area = 0;
+
+		for (int i = 0; i < dirty_count; i++) {
+			if (!renderer_can_flush_rect(&dirty_rects[i])) {
+				full_redraw = true;
+				break;
+			}
+			dirty_area += (uint64_t)dirty_rects[i].w * dirty_rects[i].h;
+		}
+
+		if (!full_redraw && dirty_area >= screen_area) {
+			full_redraw = true;
+		}
+	}
+
+	if (!full_redraw) {
+		bool flush_failed = false;
+
+		for (int i = 0; i < dirty_count; i++) {
+			mu_Rect rect = dirty_rects[i];
+
+			render_bounds = rect;
+			clip_rect = rect;
+
+#ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
+			renderer_clear_rect(rect, bg_color);
+#endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
+			renderer_draw_commands(true);
+
+			if (renderer_present_rect(&rect, i == dirty_count - 1) != 0) {
+				dirty_partial_flush_disabled = true;
+				flush_failed = true;
+				break;
+			}
+		}
+
+		renderer_reset_clip();
+
+		if (!flush_failed) {
+			return;
+		}
+
+		LOG_WRN_ONCE("MicroUI dirty region: partial display update failed, "
+			     "falling back to full redraws");
+	}
+
+	renderer_reset_clip();
+#ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
+	renderer_clear(bg_color);
+#endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
+	renderer_draw_commands(false);
 	renderer_present();
+#else
+#ifdef CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW
+	renderer_clear(bg_color);
+#endif /* CONFIG_MICROUI_RENDER_CLEAR_BEFORE_DRAW */
+	renderer_draw_commands(false);
+	renderer_present();
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
 }
 
 bool mu_needs_redraw(void)
@@ -1384,6 +2203,13 @@ bool mu_needs_redraw(void)
 	static mu_Id previous_command_hash;
 	mu_Id current_command_hash =
 		mu_get_id(&mu_ctx, &mu_ctx.command_list.items, mu_ctx.command_list.idx);
+
+#ifdef CONFIG_MICROUI_DIRTY_RECTS
+	if (dirty_bg_color_pending) {
+		previous_command_hash = current_command_hash;
+		return true;
+	}
+#endif /* CONFIG_MICROUI_DIRTY_RECTS */
 
 	if (current_command_hash == previous_command_hash) {
 		return false;

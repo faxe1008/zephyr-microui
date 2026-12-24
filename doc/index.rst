@@ -35,6 +35,7 @@ Features
 - **Extended drawing primitives** - Circles, arcs, lines, triangles, and images
 - **Animation support** - Built-in animation framework
 - **Flex layout system** - Proportional/weighted layouts
+- **Opt-in dirty rectangle tracking** - Automatically updates only regions whose draw commands changed
 
 Getting Started
 ***************
