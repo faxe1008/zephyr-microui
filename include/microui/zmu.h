@@ -90,7 +90,8 @@ int mu_setup(mu_process_frame_cb cb);
  *
  * Spawns/starts the work queue / worker thread that runs the periodic
  * render-and-event loop. The event loop will call the frame callback supplied
- * to mu_setup() on each refresh.
+ * to mu_setup() on each refresh; lazy redraw only skips rendering when the
+ * generated command list is unchanged.
  *
  * @return int 0 on success, negative errno on failure.
  *

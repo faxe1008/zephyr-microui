@@ -15,7 +15,9 @@ config MICROUI_DISPLAY_REFRESH_PERIOD
     help
       Set the display refresh period in milliseconds. This determines how often the
       display is updated with new content. A lower value results in smoother animations
-      but may increase power consumption.
+      but may increase power consumption. The period is rounded up to the system tick
+      resolution, so it should be a multiple of the tick duration (for example,
+      16 ms requires 1 ms or finer ticks).
 
 config MICROUI_LAZY_REDRAW
     bool "Enable MicroUI lazy redraw"

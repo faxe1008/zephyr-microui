@@ -78,6 +78,14 @@ static inline uint32_t fnv1a_hash(const char *text, int len)
 
 /* Work queue and work queue thread */
 #ifdef CONFIG_MICROUI_EVENT_LOOP
+#if defined(CONFIG_MICROUI_INPUT) && defined(CONFIG_INPUT_MODE_THREAD)
+#if !defined(CONFIG_INPUT_THREAD_PRIORITY_OVERRIDE)
+#warning "MicroUI event loop: enable CONFIG_INPUT_THREAD_PRIORITY_OVERRIDE and set CONFIG_INPUT_THREAD_PRIORITY numerically lower than CONFIG_MICROUI_EVENT_LOOP_THREAD_PRIORITY so input can preempt rendering"
+#elif CONFIG_INPUT_THREAD_PRIORITY >= CONFIG_MICROUI_EVENT_LOOP_THREAD_PRIORITY
+#warning "MicroUI event loop: CONFIG_INPUT_THREAD_PRIORITY must be numerically lower than CONFIG_MICROUI_EVENT_LOOP_THREAD_PRIORITY so input can preempt rendering"
+#endif
+#endif /* CONFIG_MICROUI_INPUT && CONFIG_INPUT_MODE_THREAD */
+
 static struct k_work_q mu_work_queue;
 static K_KERNEL_STACK_DEFINE(mu_work_stack, CONFIG_MICROUI_EVENT_LOOP_STACK_SIZE);
 #endif /* CONFIG_MICROUI_EVENT_LOOP */
@@ -1391,12 +1399,6 @@ bool mu_handle_tick(void)
 	mu_handle_input_events();
 #endif /* CONFIG_MICROUI_INPUT */
 
-	/* Yield to allow the input thread to process any pending input events.
-	 * This prevents the render loop from starving the input subsystem when
-	 * frames are updated continuously (e.g., during animations).
-	 */
-	k_yield();
-
 	if (frame_cb) {
 		frame_cb(&mu_ctx);
 	}
@@ -1414,25 +1416,41 @@ bool mu_handle_tick(void)
 
 #ifdef CONFIG_MICROUI_EVENT_LOOP
 
+static int64_t refresh_period_ticks(void)
+{
+	int64_t ticks = (int64_t)k_ms_to_ticks_ceil64(CONFIG_MICROUI_DISPLAY_REFRESH_PERIOD);
+
+	return ticks > 0 ? ticks : 1;
+}
+
+static int64_t next_refresh_slot;
+
 static void microui_loop_work(struct k_work *work)
 {
-	int64_t current_time = k_uptime_get();
+	int64_t period = refresh_period_ticks();
+	int64_t now;
+	int64_t delay_ticks;
 
 	mu_handle_tick();
 
-	int64_t render_time = k_uptime_get() - current_time;
-	int64_t wait_time = CONFIG_MICROUI_DISPLAY_REFRESH_PERIOD - render_time;
+	now = k_uptime_ticks();
+	next_refresh_slot += period;
 
-	/* Ensure a minimum wait time of 1ms to prevent starving other threads
-	 * (e.g., the input thread) when rendering takes longer than the
-	 * configured refresh period.
-	 */
-	if (wait_time < 1) {
-		wait_time = 1;
+	if (next_refresh_slot <= now) {
+#ifdef CONFIG_MICROUI_EVENT_LOOP_OVERRUN_SKIP
+		/* Advance to the next refresh slot that has not passed yet. */
+		do {
+			next_refresh_slot += period;
+		} while (next_refresh_slot <= now);
+#else
+		/* Run the next frame immediately, then resume from its start time. */
+		next_refresh_slot = now;
+#endif
 	}
 
+	delay_ticks = next_refresh_slot - now;
 	k_work_schedule_for_queue(&mu_work_queue, k_work_delayable_from_work(work),
-				  K_MSEC(wait_time));
+				  delay_ticks == 0 ? K_NO_WAIT : K_TICKS(delay_ticks));
 }
 
 static K_WORK_DELAYABLE_DEFINE(mu_loop_work, microui_loop_work);
@@ -1440,6 +1458,7 @@ static K_WORK_DELAYABLE_DEFINE(mu_loop_work, microui_loop_work);
 int mu_event_loop_start(void)
 {
 	__ASSERT(frame_cb, "Process frame callback not set!");
+	next_refresh_slot = k_uptime_ticks();
 	k_work_queue_start(&mu_work_queue, mu_work_stack, K_KERNEL_STACK_SIZEOF(mu_work_stack),
 			   CONFIG_MICROUI_EVENT_LOOP_THREAD_PRIORITY, NULL);
 	k_work_submit_to_queue(&mu_work_queue, &mu_loop_work.work);
