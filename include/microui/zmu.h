@@ -38,10 +38,14 @@ mu_Context *mu_get_context(void);
 /**
  * @brief Run one frame of the microui update–render loop.
  *
- * Calls the user-provided callback to update the UI state. If lazy redrawing
- * is enabled, the current state is compared against the previous one: when no
- * changes are detected, rendering is skipped; otherwise, the internal state is
- * updated and the UI is redrawn.
+ * Calls the user-provided callback to update the UI state on every tick. If
+ * lazy redrawing is enabled, the current state is compared against the
+ * previous one: when no changes are detected, rendering is skipped; otherwise,
+ * the internal state is updated and the UI is redrawn. When dirty rectangle
+ * tracking and clear-before-draw are enabled, a background-color change also
+ * triggers rendering even if the command list is unchanged. Dirty regions are
+ * updated automatically, and unsupported changes fall back to a full-screen
+ * redraw.
  *
  * @return true  if a redraw was performed.
  * @return false if no redraw was necessary.
@@ -53,6 +57,14 @@ bool mu_handle_tick(void);
  *
  * This function issues the rendering commands to draw the current state of
  * the MicroUI context to the display.
+ *
+ * @note With CONFIG_MICROUI_DIRTY_RECTS enabled, only regions affected by
+ * changed draw commands are cleared, rasterized, and flushed. This tracking is
+ * automatic; applications do not need to invalidate or request redraws for
+ * normal UI updates. Frames that cannot be isolated fall back to a full-screen
+ * redraw. Image pixel bytes and font descriptor/glyph contents are not hashed;
+ * in-place changes may not be detected while their hashed pointers and command
+ * fields remain unchanged.
  */
 void mu_render(void);
 
@@ -90,7 +102,8 @@ int mu_setup(mu_process_frame_cb cb);
  *
  * Spawns/starts the work queue / worker thread that runs the periodic
  * render-and-event loop. The event loop will call the frame callback supplied
- * to mu_setup() on each refresh.
+ * to mu_setup() on each refresh; lazy redraw only skips rendering when the
+ * generated command list is unchanged.
  *
  * @return int 0 on success, negative errno on failure.
  *
@@ -144,6 +157,10 @@ bool mu_handle_input_events(void);
  * @param color The color to set as the background (mu_Color).
  *
  * @note The change takes effect on the next frame render.
+ *       With dirty rectangle tracking and clear-before-draw enabled, a
+ *       background-color change also triggers lazy redraw. Without dirty
+ *       tracking, changing the background alone does not change the command
+ *       list used by lazy redraw detection.
  */
 void mu_set_bg_color(mu_Color color);
 

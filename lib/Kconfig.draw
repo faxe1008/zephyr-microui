@@ -15,7 +15,9 @@ config MICROUI_DISPLAY_REFRESH_PERIOD
     help
       Set the display refresh period in milliseconds. This determines how often the
       display is updated with new content. A lower value results in smoother animations
-      but may increase power consumption.
+      but may increase power consumption. The period is rounded up to the system tick
+      resolution, so it should be a multiple of the tick duration (for example,
+      16 ms requires 1 ms or finer ticks).
 
 config MICROUI_LAZY_REDRAW
     bool "Enable MicroUI lazy redraw"
@@ -23,6 +25,85 @@ config MICROUI_LAZY_REDRAW
     help
       Enable lazy redraw in MicroUI. When enabled, the display is only updated when
       there are changes to the content, reducing unnecessary redraws and saving power.
+
+config MICROUI_DIRTY_RECTS
+    bool "Enable dirty rectangle tracking"
+    help
+      Track changed draw commands between rendered frames and only clear,
+      rasterize, and flush the affected rectangles. This can reduce CPU work
+      and display traffic for mostly static UIs, especially on large displays.
+
+      Dirty tracking is opt-in and fully automatic: the frame callback is
+      still called on every refresh tick, and no application-provided redraw
+      request is required. Lazy redraw continues to compare the generated draw
+      command list with the previous frame. With dirty tracking and
+      MICROUI_RENDER_CLEAR_BEFORE_DRAW enabled, a background-color change also
+      triggers a redraw even when the draw command list is unchanged. This
+      fixes background-only updates in this configuration; behavior is
+      unchanged when MICROUI_DIRTY_RECTS is disabled.
+
+      The first frame and frames whose changes cannot be isolated fall back to
+      a full-screen redraw. Fallback also occurs when a frame exceeds
+      MICROUI_DIRTY_COMMAND_COUNT draw commands or
+      MICROUI_DIRTY_RECT_COUNT rectangles, when a non-full-width dirty
+      rectangle exceeds MICROUI_DIRTY_FLUSH_BUFFER_SIZE, when the dirty area
+      covers the whole screen, when the background color changes while
+      MICROUI_RENDER_CLEAR_BEFORE_DRAW is enabled, on monochrome displays, and
+      when the display driver rejects a partial write (partial flushing is
+      disabled after such a failure). Dirty rectangles are expanded to full
+      width on displays reporting SCREEN_INFO_X_ALIGNMENT_WIDTH.
+
+      With alpha blending enabled on an alpha-capable display,
+      MICROUI_RENDER_CLEAR_BEFORE_DRAW with a translucent background color
+      uses full-screen redraws. When clearing is disabled, frames containing
+      alpha-composited commands also use full-screen redraws, since their
+      output depends on the existing framebuffer.
+
+      This option uses RAM for command tracking (12 bytes per tracked draw
+      command), the dirty rectangle flush buffer, and temporary rectangle
+      storage on the render stack.
+
+      Dirty comparison includes draw command fields, image descriptor fields,
+      and inline text bytes, but does not hash image pixel bytes or font
+      descriptor/glyph contents. Mutating image pixels or font data in place
+      may therefore go undetected when the hashed fields and pointers stay the
+      same. Swap to a different image/font descriptor or otherwise change a
+      hashed command field when backing data changes.
+
+config MICROUI_DIRTY_RECT_COUNT
+    int "Maximum number of dirty rectangles"
+    depends on MICROUI_DIRTY_RECTS
+    default 8
+    range 1 32
+    help
+      Maximum number of dirty rectangles tracked per frame. Rectangles that
+      touch or overlap are merged. If more rectangles are needed, MicroUI falls
+      back to a full-screen redraw for that frame. Temporary rectangle storage
+      uses about 32 bytes of stack per configured rectangle.
+
+config MICROUI_DIRTY_COMMAND_COUNT
+    int "Maximum number of draw commands tracked for dirty rectangles"
+    depends on MICROUI_DIRTY_RECTS
+    default 256
+    range 16 4096
+    help
+      Maximum number of draw commands tracked between frames; clip commands
+      are not counted. Each entry uses 12 bytes of RAM. If a frame contains
+      more draw commands than this, MicroUI falls back to full-screen redraws
+      until the command count fits within this limit again. Increase this
+      value for complex UIs to keep partial updates enabled.
+
+config MICROUI_DIRTY_FLUSH_BUFFER_SIZE
+    int "Dirty rectangle flush buffer size (bytes)"
+    depends on MICROUI_DIRTY_RECTS
+    default 16384
+    range 256 1048576
+    help
+      Size of the temporary buffer used to pack dirty rectangles for partial
+      display_write() calls. Full-width dirty rectangles are passed directly
+      from the render buffer without copying. Other dirty rectangles larger
+      than this buffer fall back to a full-screen redraw. Increase this value
+      to flush larger partial regions without a full redraw.
 
 config MICROUI_RENDER_CLEAR_BEFORE_DRAW
     bool "Enable render clear before draw"

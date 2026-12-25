@@ -7,7 +7,7 @@ manifest:
   projects:
     - name: zephyr
       remote: zephyrproject-rtos
-      revision: main
+      revision: e92b5a32c093c3ea75a3ffc1cb16706c295dffda
       import:
         name-allowlist:
           - cmsis_6

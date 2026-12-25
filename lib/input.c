@@ -69,48 +69,59 @@ bool mu_handle_input_events(void)
 
 static void input_callback(struct input_event *event, void *user_data)
 {
+	ARG_UNUSED(user_data);
+
 	static bool mouse_pressed = false;
 	static struct microui_input mu_input;
+	static bool input_pending;
 
-	switch (event->code) {
-	case INPUT_ABS_X:
-		mu_input.x = event->value;
-		break;
-	case INPUT_ABS_Y:
-		mu_input.y = event->value;
-		break;
-	case INPUT_BTN_TOUCH:
-		mu_input.mouse_button = MU_MOUSE_LEFT;
-
-		if (!mouse_pressed) {
-			if (event->value) {
-				mu_input.down = true;
-				mu_input.up = false;
-			} else {
-				mu_input.down = false;
-				mu_input.up = false;
-			}
+	switch (event->type) {
+	case INPUT_EV_ABS:
+		if (event->code == INPUT_ABS_X) {
+			mu_input.x = event->value;
+		} else if (event->code == INPUT_ABS_Y) {
+			mu_input.y = event->value;
 		} else {
-			if (event->value) {
-				mu_input.down = false;
-				mu_input.up = false;
-			} else {
-				mu_input.down = false;
-				mu_input.up = true;
-			}
+			return;
 		}
-		mouse_pressed = event->value;
 		break;
+	case INPUT_EV_KEY:
+		if (event->code != INPUT_BTN_TOUCH) {
+			return;
+		}
+
+		mu_input.mouse_button = MU_MOUSE_LEFT;
+		if (event->value != 0) {
+			mu_input.down = !mouse_pressed;
+			mu_input.up = false;
+		} else {
+			mu_input.down = false;
+			mu_input.up = mouse_pressed;
+		}
+		mouse_pressed = (event->value != 0);
+		break;
+	case INPUT_EV_SYN:
+		if (event->code == INPUT_SYN_REPORT && input_pending) {
+			if (k_msgq_put(&input_events, &mu_input, K_NO_WAIT) != 0) {
+				LOG_WRN("Failed to put message in queue");
+			}
+			input_pending = false;
+			mu_input.down = false;
+			mu_input.up = false;
+		}
+		return;
 	default:
 		return;
 	}
 
-	if (!event->sync) {
-		return;
-	}
-
-	if (k_msgq_put(&input_events, &mu_input, K_NO_WAIT) != 0) {
-		LOG_WRN("Failed to put message in queue");
+	input_pending = true;
+	if (!IS_ENABLED(CONFIG_INPUT_SYNC)) {
+		if (k_msgq_put(&input_events, &mu_input, K_NO_WAIT) != 0) {
+			LOG_WRN("Failed to put message in queue");
+		}
+		input_pending = false;
+		mu_input.down = false;
+		mu_input.up = false;
 	}
 }
 

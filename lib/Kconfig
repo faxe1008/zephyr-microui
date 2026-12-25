@@ -39,17 +39,52 @@ config MICROUI_EVENT_LOOP
     bool "Enable MicroUI workqueue event loop"
     default y
     help
-      Enables a dedicated workqueue that runs the core update–draw logic,
-      while attempting to match the configured display refresh period.
+      Enables a dedicated workqueue that runs the core update–draw logic at
+      the configured display refresh period. The frame callback runs on every
+      refresh, while lazy redraw skips rendering when the command list is
+      unchanged.
 
 config MICROUI_EVENT_LOOP_THREAD_PRIORITY
     int "MicroUI event loop thread priority"
-    default 0
+    default 10
     depends on MICROUI_EVENT_LOOP
     help
-      Set the priority of the MicroUI event loop thread. This determines how the
-      event loop interacts with other threads in the system. A higher priority means
-      that the event loop will be more responsive to input events.
+      Set the priority of the MicroUI event loop thread. Lower numeric values
+      mean higher priority. The event loop should run at a lower priority
+      (numerically greater value) than the input thread so input events can be
+      queued while a frame is being rendered.
+
+      When CONFIG_INPUT_MODE_THREAD is used together with CONFIG_MICROUI_INPUT,
+      enable CONFIG_INPUT_THREAD_PRIORITY_OVERRIDE and set
+      CONFIG_INPUT_THREAD_PRIORITY to a numerically smaller value than this
+      option.
+
+choice MICROUI_EVENT_LOOP_OVERRUN_POLICY
+    prompt "MicroUI event loop overrun policy"
+    default MICROUI_EVENT_LOOP_OVERRUN_IMMEDIATE
+    depends on MICROUI_EVENT_LOOP
+    help
+      Select how the event loop schedules the next refresh when a frame takes
+      longer than the configured refresh period.
+
+config MICROUI_EVENT_LOOP_OVERRUN_IMMEDIATE
+    bool "Run next frame immediately"
+    help
+      Start the next refresh as soon as the current frame finishes when the
+      refresh deadline has already passed. This maximizes frame rate under
+      load. Input can still preempt rendering if the input thread has a
+      numerically lower priority than the event loop thread.
+
+config MICROUI_EVENT_LOOP_OVERRUN_SKIP
+    bool "Skip missed refresh slots"
+    help
+      Advance to the next future refresh slot when a frame overruns the
+      refresh period, dropping missed slots instead of running frames
+      back-to-back. This preserves stable pacing and leaves CPU time for
+      other threads, but can reduce the frame rate when a frame slightly
+      exceeds the refresh period.
+
+endchoice
 
 config MICROUI_EVENT_LOOP_STACK_SIZE
     int "MicroUI event loop stack size"

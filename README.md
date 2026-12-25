@@ -31,6 +31,7 @@ This Zephyr port adds several features not found in the original MicroUI library
 - **Input handling**: Automatic integration with Zephyr's input subsystem for touch/pointer devices
 - **Display rendering**: Direct integration with Zephyr's display driver subsystem
 - **Lazy redraw**: Only redraws when UI state changes, reducing power consumption
+- **Opt-in dirty rectangles**: Track changed draw commands and update only affected regions (`CONFIG_MICROUI_DIRTY_RECTS`)
 
 ### Drawing Extensions (`CONFIG_MICROUI_DRAW_EXTENSIONS`)
 When enabled, provides additional drawing primitives:

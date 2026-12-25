@@ -13,12 +13,12 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           path: zephyr-microui
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: 3.12
 
@@ -28,7 +28,7 @@ jobs:
           sudo apt-get install -y libsdl2-dev
 
       - name: Setup Zephyr project
-        uses: zephyrproject-rtos/action-zephyr-setup@v1
+        uses: zephyrproject-rtos/action-zephyr-setup@v1.0.17
         with:
           app-path: zephyr-microui
           toolchains: arm-zephyr-eabi:x86_64-zephyr-elf

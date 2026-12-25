@@ -143,7 +143,7 @@ def convert_to_argb_8888(img):
 
 
 def convert_to_rgb_565(img):
-    """Convert image to RGB_565 format (16-bit RGB, big-endian)."""
+    """Convert image to RGB_565 format (16-bit RGB, little-endian)."""
     data = []
     for y in range(img.height):
         for x in range(img.width):
@@ -157,9 +157,9 @@ def convert_to_rgb_565(img):
             # Pack into 16-bit value: RRRRRGGGGGGBBBBB
             rgb565 = (r5 << 11) | (g6 << 5) | b5
 
-            # Store as big-endian (MSB first)
-            data.append((rgb565 >> 8) & 0xFF)
+            # Store as little-endian (LSB first), as required by Zephyr RGB_565.
             data.append(rgb565 & 0xFF)
+            data.append((rgb565 >> 8) & 0xFF)
 
     return bytes(data)
 
