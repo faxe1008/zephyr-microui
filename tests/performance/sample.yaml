@@ -3,6 +3,8 @@ common:
   tags:
     - display
     - gui
+# The CI SDK's Xilinx QEMU lacks SDL support. Keep qemu_cortex_r5 available
+# for manual runs, but use qemu_x86 for integration.
 tests:
   libraries.gui.microui.performance.rgb888:
     platform_allow:
@@ -10,7 +12,6 @@ tests:
       - qemu_cortex_r5
     integration_platforms:
       - qemu_x86
-      - qemu_cortex_r5
     extra_configs:
       - CONFIG_DUMMY_DISPLAY_PIXEL_FORMAT_RGB_888=y
       - CONFIG_MICROUI_BITS_PER_PIXEL=24
@@ -22,7 +23,6 @@ tests:
       - qemu_cortex_r5
     integration_platforms:
       - qemu_x86
-      - qemu_cortex_r5
     extra_configs:
       - CONFIG_DUMMY_DISPLAY_PIXEL_FORMAT_RGB_565=y
       - CONFIG_MICROUI_BITS_PER_PIXEL=16
@@ -34,7 +34,6 @@ tests:
       - qemu_cortex_r5
     integration_platforms:
       - qemu_x86
-      - qemu_cortex_r5
     extra_configs:
       - CONFIG_DUMMY_DISPLAY_PIXEL_FORMAT_MONO01=y
       - CONFIG_MICROUI_BITS_PER_PIXEL=1
